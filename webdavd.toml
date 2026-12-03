@@ -2,7 +2,11 @@
 # Webdav server settings.
 #
 [server]
-  # Port(s) to listen on.
+  # Address(es) to listen on: "IP:PORT", or a Unix socket "unix/PATH".
+  # A Unix socket can have permission bits after "|" (default: 0200).
+  # On Linux, "unix/@NAME" is an abstract socket (no permission bits).
+  #   listen = "unix//run/webdavd/webdavd.sock"
+  #   listen = "unix//run/webdavd/webdavd.sock|0222"
   listen = [ "0.0.0.0:4918", "[::]:4918" ]
 
   # Tls config.

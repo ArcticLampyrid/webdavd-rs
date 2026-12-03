@@ -1,12 +1,15 @@
 use std::collections::HashMap;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::fmt;
 use std::path::Path;
 use std::process::exit;
 use std::{fs, io};
 
 use dav_server::DavMethodSet;
+use serde::de::value::SeqAccessDeserializer;
+use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
+use crate::listen::ListenAddr;
 use crate::router::Router;
 
 #[derive(Deserialize, Debug)]
@@ -53,10 +56,10 @@ impl Config {
 
 #[derive(Deserialize, Debug, Clone)]
 pub struct Server {
-    #[serde(default)]
-    pub listen:             OneOrManyAddr,
-    #[serde(default)]
-    pub tls_listen:         OneOrManyAddr,
+    #[serde(deserialize_with = "deserialize_listen", default)]
+    pub listen:             Vec<ListenAddr>,
+    #[serde(deserialize_with = "deserialize_listen", default)]
+    pub tls_listen:         Vec<ListenAddr>,
     #[serde(default)]
     pub tls_key:            Option<String>,
     #[serde(default)]
@@ -189,39 +192,6 @@ pub enum OnNotfound {
     Return,
 }
 
-#[derive(Deserialize, Debug, Clone)]
-#[serde(untagged)]
-pub enum OneOrManyAddr {
-    One(SocketAddr),
-    Many(Vec<SocketAddr>),
-}
-
-impl OneOrManyAddr {
-    pub fn is_empty(&self) -> bool {
-        match self {
-            OneOrManyAddr::One(_) => false,
-            OneOrManyAddr::Many(v) => v.is_empty(),
-        }
-    }
-}
-
-impl Default for OneOrManyAddr {
-    fn default() -> Self {
-        OneOrManyAddr::Many(Vec::new())
-    }
-}
-
-impl ToSocketAddrs for OneOrManyAddr {
-    type Iter = std::vec::IntoIter<SocketAddr>;
-    fn to_socket_addrs(&self) -> io::Result<std::vec::IntoIter<SocketAddr>> {
-        let i = match self {
-            OneOrManyAddr::Many(ref v) => v.to_owned(),
-            OneOrManyAddr::One(ref s) => vec![*s],
-        };
-        Ok(i.into_iter())
-    }
-}
-
 // keep this here for now, we might implement a enum{(u32, String} later for
 // usernames and groupnames.
 #[allow(unused)]
@@ -236,6 +206,33 @@ pub fn deserialize_group<'de, D>(deserializer: D) -> Result<Option<u32>, D::Erro
 where D: Deserializer<'de> {
     let s = String::deserialize(deserializer)?;
     s.parse::<u32>().map(Some).map_err(serde::de::Error::custom)
+}
+
+// One address (`listen = "..."`) or a list of addresses.
+//
+// Not `#[serde(untagged)]`: that replaces the parse error of an address
+// with "data did not match any variant".
+pub fn deserialize_listen<'de, D>(deserializer: D) -> Result<Vec<ListenAddr>, D::Error>
+where D: Deserializer<'de> {
+    struct AddrVisitor;
+
+    impl<'de> Visitor<'de> for AddrVisitor {
+        type Value = Vec<ListenAddr>;
+
+        fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+            f.write_str("an address or a list of addresses")
+        }
+
+        fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Self::Value, E> {
+            s.parse().map(|addr| vec![addr]).map_err(E::custom)
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
+            Vec::deserialize(SeqAccessDeserializer::new(seq))
+        }
+    }
+
+    deserializer.deserialize_any(AddrVisitor)
 }
 
 pub fn deserialize_methodset<'de, D>(deserializer: D) -> Result<Option<DavMethodSet>, D::Error>
@@ -337,5 +334,62 @@ pub fn check(cfg: &str, config: &Config) {
                 exit(1);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::listen::{UnixAddr, UnixMode};
+
+    fn listen(toml: &str) -> Result<Vec<ListenAddr>, String> {
+        toml::from_str::<Server>(toml)
+            .map(|srv| srv.listen)
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn listen_single_address() {
+        assert_eq!(
+            listen(r#"listen = "0.0.0.0:4918""#),
+            Ok(vec![ListenAddr::Tcp(([0, 0, 0, 0], 4918).into())])
+        );
+        let unix = ListenAddr::Unix(UnixAddr::Path {
+            path: "/run/webdavd.sock".into(),
+            mode: UnixMode::try_from(0o222).unwrap(),
+        });
+        assert_eq!(
+            listen(r#"listen = "unix//run/webdavd.sock|0222""#),
+            Ok(vec![unix])
+        );
+    }
+
+    #[test]
+    fn listen_mixed_list() {
+        let addrs =
+            listen(r#"listen = [ "0.0.0.0:4918", "[::]:4918", "unix//run/webdavd.sock", "unix/@webdavd" ]"#)
+                .unwrap()
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>();
+        assert_eq!(
+            addrs,
+            [
+                "0.0.0.0:4918",
+                "[::]:4918",
+                "unix//run/webdavd.sock",
+                "unix/@webdavd"
+            ]
+        );
+        assert_eq!(listen("listen = []"), Ok(vec![]));
+        assert_eq!(listen(""), Ok(vec![]));
+    }
+
+    #[test]
+    fn listen_reports_bad_address() {
+        let err = listen(r#"listen = [ "0.0.0.0:4918", "unix//run/webdavd.sock|0422" ]"#).unwrap_err();
+        assert!(err.contains("owner must have write permission"), "{}", err);
+        assert!(listen("listen = 4918").is_err());
+        assert!(listen(r#"listen = "unix/""#).is_err());
     }
 }
