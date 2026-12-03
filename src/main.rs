@@ -17,6 +17,7 @@ extern crate log;
 mod auth;
 mod cache;
 mod config;
+mod listen;
 #[cfg(feature = "pam")]
 mod pam;
 #[cfg(feature = "quota")]
@@ -26,12 +27,15 @@ mod rootfs;
 pub mod router;
 mod suid;
 mod tcp_cong;
+#[cfg(test)]
+mod testutil;
 mod tls;
 mod unixuser;
 mod userfs;
 
+use std::future::Future;
 use std::io;
-use std::net::{SocketAddr, ToSocketAddrs};
+use std::net::SocketAddr;
 use std::process::exit;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,10 +51,12 @@ use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::TcpListener;
+use tokio::signal::unix::{signal, SignalKind};
+use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
 use crate::config::{AcctType, Auth, CaseInsensitive, Handler, Location, OnNotfound};
+use crate::listen::{Accept, BindOptions, ListenAddr, Listener, PeerAddr, Scheme};
 use crate::rootfs::RootFs;
 use crate::router::MatchedRoute;
 use crate::suid::proc_switch_ugid;
@@ -156,7 +162,7 @@ impl Server {
     }
 
     // handle a request.
-    async fn route(&self, req: HttpRequest, remote_ip: SocketAddr) -> HttpResult {
+    async fn route(&self, req: HttpRequest, peer: PeerAddr) -> HttpResult {
         // Get the URI path.
         let davpath = match DavPath::from_uri(req.uri()) {
             Ok(p) => p,
@@ -190,7 +196,7 @@ impl Server {
             }
 
             // handle request.
-            let res = self.handle(req, method, path, route, location, remote_ip).await?;
+            let res = self.handle(req, method, path, route, location, peer).await?;
 
             // no on_notfound? then this is final.
             if reqdata.is_none() || res.status() != StatusCode::NOT_FOUND {
@@ -222,7 +228,7 @@ impl Server {
         path: &'a [u8],
         route: MatchedRoute<'t, 'p, usize>,
         location: &'a Location,
-        remote_ip: SocketAddr,
+        peer: PeerAddr,
     ) -> HttpResult {
         // See if we matched a :user parameter
         // If so, it must be valid UTF-8, or we return NOT_FOUND.
@@ -248,7 +254,7 @@ impl Server {
             Some(Auth::Opportunistic) | None => auth_hdr.is_some(),
         };
         let auth_user = if do_auth {
-            let user = match self.auth.auth(&req, location, remote_ip).await {
+            let user = match self.auth.auth(&req, location, peer).await {
                 Ok(user) => user,
                 Err(status) => return self.auth_error(status, location).await,
             };
@@ -516,33 +522,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(port) = port {
-        let localhosts = vec![
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            SocketAddr::from(([0u16; 8], port)),
+        config.server.listen = vec![
+            ListenAddr::Tcp(SocketAddr::from(([127, 0, 0, 1], port))),
+            ListenAddr::Tcp(SocketAddr::from(([0u16; 8], port))),
         ];
-        config.server.listen = config::OneOrManyAddr::Many(localhosts);
     }
     let config = Arc::new(config);
-
-    // resolve addresses.
-    let addrs = config
-        .server
-        .listen
-        .clone()
-        .to_socket_addrs()
-        .unwrap_or_else(|e| {
-            eprintln!("{}: {}: [server] listen: {:?}", PROGNAME, cfg, e);
-            exit(1);
-        });
-    let tls_addrs = config
-        .server
-        .tls_listen
-        .clone()
-        .to_socket_addrs()
-        .unwrap_or_else(|e| {
-            eprintln!("{}: {}: [server] listen: {:?}", PROGNAME, cfg, e);
-            exit(1);
-        });
 
     // start tokio runtime and initialize the rest from within the runtime.
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -551,73 +536,118 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
 
     rt.block_on(async move {
+        let srv = &config.server;
+
+        // The uid/gid that the server runs as, and that owns its Unix socket
+        // files. Check the privileges before the server starts processes or
+        // creates socket files.
+        let run_as = srv.uid.zip(srv.gid);
+        if run_as.is_some() && !suid::have_suid_privs() {
+            eprintln!(
+                "{}: insufficent priviliges to switch uid/gid (not root).",
+                PROGNAME
+            );
+            exit(1);
+        }
+
         // Start the PAM broker while the process still has its initial privileges.
         let auth = auth::Auth::new(config.clone(), debug_log_filter).await?;
 
         // build servers (one for each listen address).
         let dav_server = Server::new(config.clone(), auth);
-        let mut servers = Vec::new();
+        let tls_acceptor = (!srv.tls_listen.is_empty())
+            .then(|| tls_acceptor(srv))
+            .transpose()?;
+        let plain = srv.listen.iter().map(|addr| (addr, None));
+        let tls = srv.tls_listen.iter().map(|addr| (addr, tls_acceptor.clone()));
+        let bind_opts = BindOptions {
+            congestion_control: srv.congestion_control.as_deref(),
+            socket_owner:       run_as,
+        };
 
-        // Plaintext servers.
-        for sockaddr in addrs {
-            let listener = match make_listener(&config.server, sockaddr) {
-                Ok(l) => l,
-                Err(e) => {
-                    eprintln!("{}: listener on {:?}: {}", PROGNAME, sockaddr, e);
-                    exit(1);
-                },
-            };
-            println!("Listening on http://{:?}", sockaddr);
-            servers.push(accept_loop(listener, dav_server.clone(), None));
-        }
+        // Register the signal handlers after PAM/TLS setup and right before
+        // binding the listeners, so a signal during startup removes any
+        // socket files without blocking early termination before bind.
+        let shutdown = shutdown_signal()?;
 
-        // TLS servers.
-        if tls_addrs.len() > 0 {
-            let tls_acceptor = tls_acceptor(&config.server)?;
-
-            for sockaddr in tls_addrs {
-                let listener = make_listener(&config.server, sockaddr).unwrap_or_else(|e| {
-                    eprintln!("{}: listener on {:?}: {}", PROGNAME, sockaddr, e);
-                    exit(1);
-                });
-                println!("Listening on https://{:?}", sockaddr);
-                servers.push(accept_loop(
-                    listener,
-                    dav_server.clone(),
-                    Some(tls_acceptor.clone()),
-                ));
-            }
-        }
+        // Bind all listeners while the process has its initial privileges.
+        // If a bind fails, collect() drops the listeners that are already
+        // bound, which removes their socket files.
+        let servers = plain
+            .chain(tls)
+            .map(|(addr, tls_acceptor)| {
+                let listener = addr
+                    .bind(&bind_opts)
+                    .map_err(|e| format!("{}: listener on {}: {}", PROGNAME, addr, e))?;
+                let scheme = match tls_acceptor {
+                    Some(_) => Scheme::Https,
+                    None => Scheme::Http,
+                };
+                println!("Listening on {}", addr.url(scheme));
+                Ok(accept_loop(listener, dav_server.clone(), tls_acceptor))
+            })
+            .collect::<Result<Vec<_>, String>>()
+            .unwrap_or_else(|e| {
+                eprintln!("{}", e);
+                exit(1);
+            });
 
         // drop privs.
-        if let (Some(uid), Some(gid)) = (config.server.uid, config.server.gid) {
-            if !suid::have_suid_privs() {
-                eprintln!(
-                    "{}: insufficent priviliges to switch uid/gid (not root).",
-                    PROGNAME
-                );
-                exit(1);
-            }
+        if let Some((uid, gid)) = run_as {
             proc_switch_ugid(uid, gid, config.uses_setuid());
         }
 
-        // spawn all servers, and wait for them to finish.
-        let tasks: Vec<_> = servers.into_iter().map(tokio::spawn).collect();
-        for task in tasks {
-            let _ = task.await;
-        }
+        // spawn all servers, and run until a shutdown signal.
+        let mut tasks: JoinSet<()> = servers.into_iter().collect();
+        let result = tokio::select! {
+            // Accept loops run forever, so any result is a failure.
+            res = tasks.join_next() => {
+                let msg = match res {
+                    Some(Err(e)) => format!("accept loop failed: {}", e),
+                    _ => "accept loop exited unexpectedly".to_owned(),
+                };
+                error!("{}", msg);
+                Err(msg.into())
+            },
+            _ = shutdown => {
+                info!("shutting down");
+                Ok(())
+            },
+        };
+        // Stopping the servers drops the listeners, which removes the
+        // Unix socket files.
+        tasks.shutdown().await;
 
-        Ok::<_, Box<dyn std::error::Error>>(())
+        result
+    })
+}
+
+// Register handlers for SIGINT and SIGTERM. The returned future completes
+// when one of the signals arrives.
+fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        tokio::select! {
+            _ = interrupt.recv() => {},
+            _ = terminate.recv() => {},
+        }
     })
 }
 
 // Accept connections on a listener, and serve each one on its own task.
-//
+async fn accept_loop(listener: Listener, dav_server: Server, tls_acceptor: Option<TlsAcceptor>) {
+    match listener {
+        Listener::Tcp(listener) => serve_listener(listener, dav_server, tls_acceptor).await,
+        Listener::Unix(listener) => serve_listener(listener, dav_server, tls_acceptor).await,
+    }
+}
+
 // Errors on individual connections (including failed TLS handshakes)
 // only affect that connection; the accept loop keeps running.
-async fn accept_loop(listener: TcpListener, dav_server: Server, tls_acceptor: Option<TlsAcceptor>) {
+async fn serve_listener<L: Accept>(listener: L, dav_server: Server, tls_acceptor: Option<TlsAcceptor>) {
     loop {
-        let (stream, remote_addr) = match listener.accept().await {
+        let (stream, peer) = match listener.accept().await {
             Ok(s) => s,
             Err(e) => {
                 if !is_connection_error(&e) {
@@ -632,14 +662,14 @@ async fn accept_loop(listener: TcpListener, dav_server: Server, tls_acceptor: Op
         let dav_server = dav_server.clone();
         match tls_acceptor.clone() {
             None => {
-                tokio::spawn(serve_connection(dav_server, stream, remote_addr));
+                tokio::spawn(serve_connection(dav_server, stream, peer));
             },
             Some(tls_acceptor) => {
                 tokio::spawn(async move {
                     match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(stream)).await {
-                        Ok(Ok(stream)) => serve_connection(dav_server, stream, remote_addr).await,
-                        Ok(Err(e)) => debug!("{}: TLS handshake failed: {}", remote_addr, e),
-                        Err(_) => debug!("{}: TLS handshake timed out", remote_addr),
+                        Ok(Ok(stream)) => serve_connection(dav_server, stream, peer).await,
+                        Ok(Err(e)) => debug!("{}: TLS handshake failed: {}", peer, e),
+                        Err(_) => debug!("{}: TLS handshake timed out", peer),
                     }
                 });
             },
@@ -656,17 +686,17 @@ fn is_connection_error(e: &io::Error) -> bool {
 }
 
 // Serve HTTP/1.1 and HTTP/2 on a single connection.
-async fn serve_connection<S>(dav_server: Server, stream: S, remote_addr: SocketAddr)
+async fn serve_connection<S>(dav_server: Server, stream: S, peer: PeerAddr)
 where S: AsyncRead + AsyncWrite + Send + Unpin + 'static {
     let service = service_fn(move |req: http::Request<Incoming>| {
         let dav_server = dav_server.clone();
-        async move { dav_server.route(req.map(BodyExt::boxed), remote_addr).await }
+        async move { dav_server.route(req.map(BodyExt::boxed), peer).await }
     });
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
     builder.http2().timer(TokioTimer::new());
     if let Err(e) = builder.serve_connection(TokioIo::new(stream), service).await {
-        debug!("{}: connection error: {}", remote_addr, e);
+        debug!("{}: connection error: {}", peer, e);
     }
 }
 
@@ -703,32 +733,6 @@ fn expand_directory(dir: &str, pwd: Option<&Arc<unixuser::User>>) -> Result<Stri
     };
     let homedir = pwd.dir.to_str().ok_or(StatusCode::NOT_FOUND)?;
     Ok(format!("{}/{}", homedir, &dir[1..]))
-}
-
-// Make a new TcpListener, and if it's a V6 listener, set the
-// V6_V6ONLY socket option on it.
-fn make_listener(srv: &config::Server, addr: SocketAddr) -> io::Result<TcpListener> {
-    use socket2::{Domain, Protocol, SockAddr, Socket, Type};
-    let s = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    if let Some(cong) = srv.congestion_control.as_ref() {
-        tcp_cong::set_congestion_control(&s, cong).map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("congestion control {}: {}", cong, e),
-            )
-        })?;
-    }
-    if addr.is_ipv6() {
-        s.set_only_v6(true)?;
-    }
-    s.set_nonblocking(true)?;
-    s.set_tcp_nodelay(true)?;
-    s.set_reuse_address(true)?;
-    let addr: SockAddr = addr.into();
-    s.bind(&addr)?;
-    s.listen(128)?;
-    let listener: std::net::TcpListener = s.into();
-    TcpListener::from_std(listener)
 }
 
 #[cfg(test)]
@@ -808,5 +812,48 @@ mod tests {
         // The allowed methods are the union over all matching locations.
         let allowed = router::methods(matched.allowed.unwrap()).collect::<Vec<_>>();
         assert_eq!(allowed, TEST_ALLOW.split(", ").collect::<Vec<_>>());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn serves_http_over_unix_socket() {
+        use crate::testutil::{within, TempDir};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("hello.txt"), "hello over unix\n").unwrap();
+        let config = format!(
+            r#"
+            [server]
+            [[location]]
+            route = [ "/files/*path" ]
+            methods = [ "webdav-ro" ]
+            handler = "filesystem"
+            directory = "{}"
+            "#,
+            dir.0.display()
+        );
+        let mut config: config::Config = toml::from_str(&config).unwrap();
+        config::build_routes("test", &mut config).unwrap();
+        let config = Arc::new(config);
+        let auth = auth::Auth::new(config.clone(), None).await.unwrap();
+        let server = Server::new(config.clone(), auth);
+
+        let sock = dir.0.join("webdavd.sock");
+        let addr: ListenAddr = format!("unix/{}|0222", sock.display()).parse().unwrap();
+        let listener = addr.bind(&BindOptions::default()).unwrap();
+        let task = tokio::spawn(accept_loop(listener, server, None));
+
+        let mut stream = within(tokio::net::UnixStream::connect(&sock)).await.unwrap();
+        let req = "GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+        within(stream.write_all(req.as_bytes())).await.unwrap();
+        let mut resp = String::new();
+        within(stream.read_to_string(&mut resp)).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
+        assert!(resp.ends_with("\r\n\r\nhello over unix\n"), "{}", resp);
+
+        // Stopping the server removes the socket file.
+        task.abort();
+        let _ = within(task).await;
+        assert!(!sock.exists());
     }
 }
