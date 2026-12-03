@@ -20,6 +20,9 @@ mod config;
 mod listen;
 #[cfg(feature = "pam")]
 mod pam;
+// Without PAM, no code uses the client IP address.
+#[cfg_attr(not(feature = "pam"), allow(dead_code))]
+mod proxy;
 #[cfg(feature = "quota")]
 mod quota;
 mod rootfs;
