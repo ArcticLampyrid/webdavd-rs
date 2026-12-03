@@ -12,7 +12,7 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{lchown, FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -243,18 +243,6 @@ pub enum PeerAddr {
     Tcp(SocketAddr),
     /// A client on a Unix socket. Such clients are usually unnamed.
     Unix,
-}
-
-impl PeerAddr {
-    /// The IP address of the client. `None` for a Unix socket.
-    // Only PAM authentication uses the client IP address.
-    #[cfg_attr(not(feature = "pam"), allow(dead_code))]
-    pub fn ip(&self) -> Option<IpAddr> {
-        match self {
-            PeerAddr::Tcp(addr) => Some(addr.ip()),
-            PeerAddr::Unix => None,
-        }
-    }
 }
 
 impl fmt::Display for PeerAddr {
@@ -717,11 +705,10 @@ mod tests {
     }
 
     #[test]
-    fn peer_addr_ip_and_display() {
+    fn peer_addr_display() {
         let tcp = |s: &str| PeerAddr::Tcp(s.parse().unwrap());
-        assert_eq!(tcp("192.0.2.1:1234").ip(), Some([192, 0, 2, 1].into()));
-        assert_eq!(PeerAddr::Unix.ip(), None);
         assert_eq!(PeerAddr::Unix.to_string(), "unix");
+        assert_eq!(tcp("192.0.2.1:1234").to_string(), "192.0.2.1:1234");
         assert_eq!(tcp("[::1]:80").to_string(), "[::1]:80");
     }
 

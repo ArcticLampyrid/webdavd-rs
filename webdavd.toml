@@ -27,6 +27,18 @@
   # SIGTERM skips the rest of this wait.
   # shutdown_timeout = 30
 
+  # Reverse proxies whose X-Forwarded-For header is trusted (default: none).
+  # Each entry is an IP address, a CIDR network, or "unix". The server trusts
+  # each peer that matches an entry, on every listener:
+  # - "127.0.0.1" trusts all local processes that connect from 127.0.0.1.
+  # - "10.0.0.0/8" trusts all hosts in this network.
+  # - "unix" trusts all clients on all Unix socket listeners. Use it only if
+  #   your proxy is the only client that can connect to these sockets.
+  # The server reads X-Forwarded-For from right to left and uses the first
+  # address that is not a trusted proxy as the client IP address for PAM.
+  # If the peer is not a trusted proxy, the server ignores X-Forwarded-For.
+  # trusted_proxies = [ "127.0.0.1", "::1", "unix" ]
+
 #
 # User settings.
 #

@@ -56,10 +56,11 @@ There is also an [example nginx proxy](examples/nginx-proxy.conf) configuration.
 
 ## Notes.
 
-The built-in PAM client will add the client IP address to PAM requests.
-If the client IP adress is localhost (127/8 or ::1), or the client connects
-through a Unix socket, then the content of the X-Forwarded-For header is used
-instead (if present) to allow for aforementioned frontend proxies.
+The built-in PAM client adds the client IP address to PAM requests.
+If you use a frontend proxy, add its address to `trusted_proxies` in the
+`[server]` section. Then the server gets the client IP address from the
+X-Forwarded-For header. The server ignores this header from all other
+clients. By default, no proxy is trusted.
 
 ## Authors.
 
