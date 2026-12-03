@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::io;
 use std::sync::Arc;
 
@@ -51,6 +52,20 @@ impl Auth {
             pam_cache: crate::cache::new_optional_cache(config.pam.cache_timeout),
             config,
         })
+    }
+
+    /// Completes when the PAM broker has stopped (see `PamAuth::stopped`).
+    /// The broker stops when all clones of this `Auth` are dropped. Completes
+    /// at once if no location uses PAM.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        #[cfg(feature = "pam")]
+        let pam = self.pam_auth.as_ref().map(PamAuth::stopped);
+        async move {
+            #[cfg(feature = "pam")]
+            if let Some(pam) = pam {
+                pam.await;
+            }
+        }
     }
 
     // authenticate user.

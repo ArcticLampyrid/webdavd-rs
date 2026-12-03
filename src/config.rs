@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
 use std::process::exit;
+use std::time::Duration;
 use std::{fs, io};
 
 use dav_server::DavMethodSet;
@@ -74,6 +75,13 @@ pub struct Server {
     pub cors:               bool,
     #[serde(default)]
     pub congestion_control: Option<String>,
+    /// How long to wait for open connections at shutdown.
+    #[serde(deserialize_with = "deserialize_secs", default = "default_shutdown_timeout")]
+    pub shutdown_timeout:   Duration,
+}
+
+fn default_shutdown_timeout() -> Duration {
+    Duration::from_secs(30)
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -235,6 +243,12 @@ where D: Deserializer<'de> {
     deserializer.deserialize_any(AddrVisitor)
 }
 
+// A number of seconds.
+fn deserialize_secs<'de, D>(deserializer: D) -> Result<Duration, D::Error>
+where D: Deserializer<'de> {
+    u64::deserialize(deserializer).map(Duration::from_secs)
+}
+
 pub fn deserialize_methodset<'de, D>(deserializer: D) -> Result<Option<DavMethodSet>, D::Error>
 where D: Deserializer<'de> {
     let m = Vec::<String>::deserialize(deserializer)?;
@@ -391,5 +405,14 @@ mod tests {
         assert!(err.contains("owner must have write permission"), "{}", err);
         assert!(listen("listen = 4918").is_err());
         assert!(listen(r#"listen = "unix/""#).is_err());
+    }
+
+    #[test]
+    fn shutdown_timeout_default_and_custom() {
+        let timeout = |toml: &str| toml::from_str::<Server>(toml).map(|srv| srv.shutdown_timeout);
+        assert_eq!(timeout("").unwrap(), Duration::from_secs(30));
+        assert_eq!(timeout("shutdown_timeout = 5").unwrap(), Duration::from_secs(5));
+        assert_eq!(timeout("shutdown_timeout = 0").unwrap(), Duration::ZERO);
+        assert!(timeout("shutdown_timeout = -1").is_err());
     }
 }

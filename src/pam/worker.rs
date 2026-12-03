@@ -13,7 +13,9 @@ use std::io::{self, Read, Write};
 use pam_client2::{Context, ConversationHandler, ErrorCode, Flag};
 
 use super::protocol::{self, AuthRequest, Method, RpcMessage, RpcResult};
-use super::{check_os, disable_core_dumps, set_rlimit, take_stdio, PamError, BROKER_PID_ENV};
+use super::{
+    check_os, disable_core_dumps, discard_stop_signals, set_rlimit, take_stdio, PamError, BROKER_PID_ENV,
+};
 
 /// Maximum number of open files in a worker.
 const MAX_NOFILE: libc::rlim_t = 256;
@@ -26,6 +28,7 @@ pub fn main() -> io::Result<()> {
 /// Sets up the process, then serves requests until end of input.
 pub(super) fn run(authenticate: impl Fn(&AuthRequest) -> Result<String, PamError>) -> io::Result<()> {
     let (input, output) = take_stdio()?;
+    discard_stop_signals()?;
     exit_with_broker()?;
     disable_core_dumps()?;
     if let Err(e) = lower_nofile_limit() {
@@ -35,13 +38,14 @@ pub(super) fn run(authenticate: impl Fn(&AuthRequest) -> Result<String, PamError
 }
 
 /// Makes the kernel stop this worker when the broker exits, also when the
-/// broker is killed while this worker hangs in a PAM module.
+/// broker is killed while this worker hangs in a PAM module. The signal is
+/// SIGKILL, because SIGTERM does nothing in this worker.
 fn exit_with_broker() -> io::Result<()> {
     #[cfg(target_os = "linux")]
-    check_os(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) })?;
+    check_os(unsafe { libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong) })?;
     #[cfg(target_os = "freebsd")]
     {
-        let mut signal = libc::SIGTERM;
+        let mut signal = libc::SIGKILL;
         check_os(unsafe { super::procctl_self(libc::PROC_PDEATHSIG_CTL, &mut signal) })?;
     }
     // The broker can have exited before the signal was set up. Then this

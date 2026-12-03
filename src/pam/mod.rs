@@ -16,6 +16,10 @@
 //! - The server ([`client`]) sends requests to the broker. If the broker
 //!   exits, the server exits too, because it cannot start a privileged broker
 //!   again.
+//! - The broker and the workers catch SIGINT and SIGTERM and do nothing, and
+//!   stop at end of input. Thus only the server decides when to stop, also
+//!   when a signal goes to all webdavd processes (for example Ctrl-C in a
+//!   terminal).
 
 mod broker;
 mod client;
@@ -173,6 +177,30 @@ fn take_stdio() -> io::Result<(File, File)> {
         }
     }
     Ok((input, output))
+}
+
+/// Makes SIGINT and SIGTERM do nothing, so that a signal for the server does
+/// not stop a PAM process during the graceful shutdown of the server. A PAM
+/// process stops at end of input: when the server exits, also if it is killed.
+///
+/// The signals are caught, not set to `SIG_IGN`: `exec` resets a caught
+/// signal to its default action, thus helper programs that PAM modules start
+/// (for example `unix_chkpwd`) do not inherit this. `SA_RESTART` restarts
+/// most system calls that a signal interrupts; the others (for example
+/// `poll`) fail with `EINTR`.
+///
+/// A signal that arrives before this call stops the process.
+fn discard_stop_signals() -> io::Result<()> {
+    extern "C" fn do_nothing(_: libc::c_int) {}
+
+    let mut action: libc::sigaction = unsafe { std::mem::zeroed() };
+    action.sa_sigaction = do_nothing as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    action.sa_flags = libc::SA_RESTART;
+    check_os(unsafe { libc::sigemptyset(&mut action.sa_mask) })?;
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        check_os(unsafe { libc::sigaction(signal, &action, std::ptr::null_mut()) })?;
+    }
+    Ok(())
 }
 
 /// Prevents core dumps and tracing by other processes of the same uid,
