@@ -16,6 +16,7 @@ use futures::future::join_all;
 use super::broker;
 use super::protocol::{self, AuthRequest, RpcMessage, RpcResult};
 use super::{BrokerOptions, PamAuth, PamError, ProcessCommand};
+use crate::testutil::within;
 
 /// `broker` or `worker`.
 const ROLE_ENV: &str = "WEBDAVD_TEST_PAM_ROLE";
@@ -446,21 +447,30 @@ async fn restart_failure_helper() {
     panic!("process did not exit after restart failure");
 }
 
-#[test]
-fn restart_failure_exits_process() {
-    let log = TempLog::new("fail-restart");
+/// Runs the helper test `name` in a subprocess, with `log` as its event log.
+/// Returns its exit code and its stderr.
+fn run_helper(name: &str, log: &TempLog) -> (Option<i32>, String) {
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args([
             "--exact",
-            "pam::tests::restart_failure_helper",
+            &format!("pam::tests::{}", name),
             "--ignored",
             "--nocapture",
         ])
         .env(HELPER_LOG_ENV, log.path())
         .output()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "stderr: {}", stderr);
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn restart_failure_exits_process() {
+    let log = TempLog::new("fail-restart");
+    let (code, stderr) = run_helper("restart_failure_helper", &log);
+    assert_eq!(code, Some(1), "stderr: {}", stderr);
     assert!(
         stderr.contains("PAM broker exited unexpectedly"),
         "stderr: {}",
@@ -484,8 +494,71 @@ async fn drop_stops_broker_and_workers() {
     drop(pam);
     assert!(auth(&other, "alice", "secret").await.is_ok());
     assert_eq!(log.count("exit"), 0);
+    let stopped = other.stopped();
     drop(other);
-    log.wait_for("exit", 2).await;
-    log.wait_for("broker-exit-0", 1).await;
+    within(stopped).await;
+    // The broker logs its exit before it exits; the workers exit before it.
+    assert_eq!(log.count("broker-exit-0"), 1);
+    assert_eq!(log.count("exit"), 2);
     assert_eq!(log.count("start"), 2);
+}
+
+/// Runs in a subprocess (see `stop_signals_do_not_stop_pam_processes`),
+/// because a broker that stops exits the process.
+#[tokio::test]
+#[ignore]
+async fn stop_signals_helper() {
+    let Ok(log) = std::env::var(HELPER_LOG_ENV) else {
+        return;
+    };
+    let log = EventLog(log.into());
+    let pam = PamAuth::new(broker_options(log.path(), 2, None)).await;
+    let pids = [log.pids("broker-start"), log.pids("start")].concat();
+    assert_eq!(pids.len(), 3);
+    for pid in &pids {
+        assert_catches_stop_signals(*pid);
+        for signal in [libc::SIGINT, libc::SIGTERM] {
+            assert_eq!(unsafe { libc::kill(*pid, signal) }, 0);
+        }
+    }
+    // A worker that stopped would be replaced; a broker that stopped would
+    // exit this process.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(auth(&pam, "alice", "secret").await.is_ok());
+    assert_eq!(log.count("start"), 2);
+
+    let stopped = pam.stopped();
+    drop(pam);
+    within(stopped).await;
+}
+
+/// Checks that SIGINT and SIGTERM are caught, not ignored: programs that
+/// `pid` starts must get the default action.
+fn assert_catches_stop_signals(
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] pid: libc::pid_t,
+) {
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::fs::read_to_string(format!("/proc/{}/status", pid)).unwrap();
+        let mask = |name: &str| {
+            let line = status.lines().find_map(|line| line.strip_prefix(name)).unwrap();
+            u64::from_str_radix(line.trim(), 16).unwrap()
+        };
+        let stop_signals = (1 << (libc::SIGINT - 1)) | (1 << (libc::SIGTERM - 1));
+        assert_eq!(mask("SigCgt:") & stop_signals, stop_signals, "{}", status);
+        assert_eq!(mask("SigIgn:") & stop_signals, 0, "{}", status);
+    }
+}
+
+/// A Ctrl-C in a terminal sends SIGINT to the server and the broker. The
+/// broker and the workers must keep running for the graceful shutdown of the
+/// server, and stop only at end of input.
+#[test]
+fn stop_signals_do_not_stop_pam_processes() {
+    let log = TempLog::new("signals");
+    let (code, stderr) = run_helper("stop_signals_helper", &log);
+    assert_eq!(code, Some(0), "stderr: {}", stderr);
+    assert_eq!(log.count("start"), 2);
+    assert_eq!(log.count("exit"), 2);
+    assert_eq!(log.count("broker-exit-0"), 1);
 }

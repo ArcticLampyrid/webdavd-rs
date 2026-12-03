@@ -8,11 +8,13 @@
 
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::future::Future;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures::future::{BoxFuture, FutureExt};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
@@ -117,6 +119,8 @@ struct Shared {
     pending:  PendingTable,
     next_id:  AtomicU64,
     deadline: Duration,
+    /// Completes when the driver task ends (see [`drive`]).
+    stopped:  futures::future::Shared<BoxFuture<'static, ()>>,
 }
 
 impl PamAuth {
@@ -145,7 +149,7 @@ impl PamAuth {
 
         let (frames, frames_rx) = mpsc::unbounded_channel();
         let pending = PendingTable::default();
-        tokio::spawn(drive(child, stdin, stdout, frames_rx, pending.clone()));
+        let driver = tokio::spawn(drive(child, stdin, stdout, frames_rx, pending.clone()));
         PamAuth {
             shared: Arc::new(Shared {
                 frames,
@@ -153,6 +157,7 @@ impl PamAuth {
                 // `id` 0 was the handshake.
                 next_id: AtomicU64::new(1),
                 deadline: opts.deadline,
+                stopped: driver.map(drop).boxed().shared(),
             }),
         }
     }
@@ -191,6 +196,17 @@ impl PamAuth {
             Ok(Err(_)) => unavailable(BROKER_GONE),
             Err(_) => unavailable("timed out"),
         }
+    }
+
+    /// Completes when the broker has exited and is reaped. The future does
+    /// not keep the broker running: the broker stops when all [`PamAuth`]
+    /// handles are dropped.
+    ///
+    /// A broker that does not exit in time is killed. If this process has
+    /// dropped its privileges, it cannot kill the broker: then the future
+    /// completes while the broker still runs.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + 'static {
+        self.shared.stopped.clone()
     }
 
     /// Number of callers that wait for a response.

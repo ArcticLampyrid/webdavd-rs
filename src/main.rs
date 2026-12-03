@@ -25,6 +25,7 @@ mod quota;
 mod rootfs;
 #[doc(hidden)]
 pub mod router;
+mod shutdown;
 mod suid;
 mod tcp_cong;
 #[cfg(test)]
@@ -36,6 +37,7 @@ mod userfs;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::pin;
 use std::process::exit;
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,7 +53,6 @@ use hyper::{body::Incoming, service::service_fn};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use hyper_util::server::conn::auto;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::signal::unix::{signal, SignalKind};
 use tokio::task::JoinSet;
 use tokio_rustls::TlsAcceptor;
 
@@ -59,6 +60,7 @@ use crate::config::{AcctType, Auth, CaseInsensitive, Handler, Location, OnNotfou
 use crate::listen::{Accept, BindOptions, ListenAddr, Listener, PeerAddr, Scheme};
 use crate::rootfs::RootFs;
 use crate::router::MatchedRoute;
+use crate::shutdown::{Shutdown, ShutdownController, Signals};
 use crate::suid::proc_switch_ugid;
 use crate::tls::tls_acceptor;
 use crate::userfs::UserFs;
@@ -535,7 +537,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .enable_time()
         .build()?;
 
-    rt.block_on(async move {
+    let result = rt.block_on(async move {
         let srv = &config.server;
 
         // The uid/gid that the server runs as, and that owns its Unix socket
@@ -552,6 +554,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
         // Start the PAM broker while the process still has its initial privileges.
         let auth = auth::Auth::new(config.clone(), debug_log_filter).await?;
+        let auth_stopped = auth.stopped();
 
         // build servers (one for each listen address).
         let dav_server = Server::new(config.clone(), auth);
@@ -568,7 +571,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Register the signal handlers after PAM/TLS setup and right before
         // binding the listeners, so a signal during startup removes any
         // socket files without blocking early termination before bind.
-        let shutdown = shutdown_signal()?;
+        let mut signals = Signals::new()?;
+        let controller = ShutdownController::new();
 
         // Bind all listeners while the process has its initial privileges.
         // If a bind fails, collect() drops the listeners that are already
@@ -584,13 +588,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     None => Scheme::Http,
                 };
                 println!("Listening on {}", addr.url(scheme));
-                Ok(accept_loop(listener, dav_server.clone(), tls_acceptor))
+                Ok(accept_loop(
+                    listener,
+                    dav_server.clone(),
+                    tls_acceptor,
+                    controller.handle(),
+                ))
             })
             .collect::<Result<Vec<_>, String>>()
             .unwrap_or_else(|e| {
                 eprintln!("{}", e);
                 exit(1);
             });
+        // Only the accept loops and their connections hold a server now.
+        // When they end, the PAM broker stops.
+        drop(dav_server);
 
         // drop privs.
         if let Some((uid, gid)) = run_as {
@@ -600,7 +612,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // spawn all servers, and run until a shutdown signal.
         let mut tasks: JoinSet<()> = servers.into_iter().collect();
         let result = tokio::select! {
-            // Accept loops run forever, so any result is a failure.
+            // Accept loops run until shutdown, so any result is a failure.
             res = tasks.join_next() => {
                 let msg = match res {
                     Some(Err(e)) => format!("accept loop failed: {}", e),
@@ -609,69 +621,121 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 error!("{}", msg);
                 Err(msg.into())
             },
-            _ = shutdown => {
-                info!("shutting down");
+            signal = signals.recv() => {
+                info!("received {}, shutting down", signal);
                 Ok(())
             },
         };
-        // Stopping the servers drops the listeners, which removes the
-        // Unix socket files.
-        tasks.shutdown().await;
-
+        shutdown_gracefully(
+            controller,
+            tasks,
+            auth_stopped,
+            srv.shutdown_timeout,
+            signals.recv(),
+        )
+        .await;
         result
-    })
+    });
+    // Do not wait for blocking file operations of connections that the
+    // shutdown abandoned.
+    rt.shutdown_background();
+    result
 }
 
-// Register handlers for SIGINT and SIGTERM. The returned future completes
-// when one of the signals arrives.
-fn shutdown_signal() -> io::Result<impl Future<Output = ()>> {
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    Ok(async move {
-        tokio::select! {
-            _ = interrupt.recv() => {},
-            _ = terminate.recv() => {},
+// Stops the accept loops, waits for the open connections, then waits for
+// `auth_stopped`. Gives up when `timeout` expires or `next_signal`
+// completes, also if an accept loop does not stop.
+async fn shutdown_gracefully(
+    controller: ShutdownController,
+    mut tasks: JoinSet<()>,
+    auth_stopped: impl Future<Output = ()>,
+    timeout: Duration,
+    next_signal: impl Future<Output = &'static str>,
+) {
+    let draining = controller.start();
+    let graceful = async {
+        // When the accept loops end, they drop their listeners, which
+        // removes the Unix socket files. A panic also drops the listener.
+        while tasks.join_next().await.is_some() {}
+        let open = draining.open_handles();
+        if open > 0 {
+            info!("waiting for {} open connections", open);
         }
-    })
+        draining.drained().await;
+        info!("all connections closed");
+        auth_stopped.await;
+    };
+    let gave_up = tokio::select! {
+        () = graceful => None,
+        () = tokio::time::sleep(timeout) => {
+            Some(format!("shutdown timeout of {}s expired", timeout.as_secs()))
+        },
+        signal = next_signal => Some(format!("received {} during shutdown", signal)),
+    };
+    if let Some(reason) = gave_up {
+        warn!(
+            "{}: stopping with {} open connections",
+            reason,
+            draining.open_handles()
+        );
+    }
 }
 
-// Accept connections on a listener, and serve each one on its own task.
-async fn accept_loop(listener: Listener, dav_server: Server, tls_acceptor: Option<TlsAcceptor>) {
+// Accept connections on a listener, and serve each one on its own task,
+// until the shutdown starts.
+async fn accept_loop(
+    listener: Listener,
+    dav_server: Server,
+    tls_acceptor: Option<TlsAcceptor>,
+    shutdown: Shutdown,
+) {
     match listener {
-        Listener::Tcp(listener) => serve_listener(listener, dav_server, tls_acceptor).await,
-        Listener::Unix(listener) => serve_listener(listener, dav_server, tls_acceptor).await,
+        Listener::Tcp(listener) => serve_listener(listener, dav_server, tls_acceptor, shutdown).await,
+        Listener::Unix(listener) => serve_listener(listener, dav_server, tls_acceptor, shutdown).await,
     }
 }
 
 // Errors on individual connections (including failed TLS handshakes)
 // only affect that connection; the accept loop keeps running.
-async fn serve_listener<L: Accept>(listener: L, dav_server: Server, tls_acceptor: Option<TlsAcceptor>) {
-    loop {
-        let (stream, peer) = match listener.accept().await {
-            Ok(s) => s,
-            Err(e) => {
-                if !is_connection_error(&e) {
-                    // Most likely out of filedescriptors. Back off for a bit
-                    // so that we do not spin on accept().
-                    error!("accept error: {}", e);
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-                continue;
-            },
-        };
+async fn serve_listener<L: Accept>(
+    listener: L,
+    dav_server: Server,
+    tls_acceptor: Option<TlsAcceptor>,
+    mut shutdown: Shutdown,
+) {
+    while let Some((stream, peer)) = shutdown.until_started(accept(&listener)).await {
         let dav_server = dav_server.clone();
+        let mut shutdown = shutdown.clone();
         match tls_acceptor.clone() {
             None => {
-                tokio::spawn(serve_connection(dav_server, stream, peer));
+                tokio::spawn(serve_connection(dav_server, stream, peer, shutdown));
             },
             Some(tls_acceptor) => {
                 tokio::spawn(async move {
-                    match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(stream)).await {
-                        Ok(Ok(stream)) => serve_connection(dav_server, stream, peer).await,
-                        Ok(Err(e)) => debug!("{}: TLS handshake failed: {}", peer, e),
-                        Err(_) => debug!("{}: TLS handshake timed out", peer),
+                    let handshake = tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, tls_acceptor.accept(stream));
+                    match shutdown.until_started(handshake).await {
+                        Some(Ok(Ok(stream))) => serve_connection(dav_server, stream, peer, shutdown).await,
+                        Some(Ok(Err(e))) => debug!("{}: TLS handshake failed: {}", peer, e),
+                        Some(Err(_)) => debug!("{}: TLS handshake timed out", peer),
+                        None => debug!("{}: TLS handshake stopped by shutdown", peer),
                     }
                 });
+            },
+        }
+    }
+}
+
+// Accepts the next connection. Tries again after an error.
+async fn accept<L: Accept>(listener: &L) -> (L::Stream, PeerAddr) {
+    loop {
+        match listener.accept().await {
+            Ok(connection) => return connection,
+            Err(e) if is_connection_error(&e) => {},
+            Err(e) => {
+                // Most likely out of filedescriptors. Back off for a bit
+                // so that we do not spin on accept().
+                error!("accept error: {}", e);
+                tokio::time::sleep(Duration::from_secs(1)).await;
             },
         }
     }
@@ -685,8 +749,9 @@ fn is_connection_error(e: &io::Error) -> bool {
     )
 }
 
-// Serve HTTP/1.1 and HTTP/2 on a single connection.
-async fn serve_connection<S>(dav_server: Server, stream: S, peer: PeerAddr)
+// Serve HTTP/1.1 and HTTP/2 on a single connection. When the shutdown
+// starts, finish the open requests, then close the connection.
+async fn serve_connection<S>(dav_server: Server, stream: S, peer: PeerAddr, mut shutdown: Shutdown)
 where S: AsyncRead + AsyncWrite + Send + Unpin + 'static {
     let service = service_fn(move |req: http::Request<Incoming>| {
         let dav_server = dav_server.clone();
@@ -695,7 +760,15 @@ where S: AsyncRead + AsyncWrite + Send + Unpin + 'static {
     let mut builder = auto::Builder::new(TokioExecutor::new());
     builder.http1().timer(TokioTimer::new());
     builder.http2().timer(TokioTimer::new());
-    if let Err(e) = builder.serve_connection(TokioIo::new(stream), service).await {
+    let mut conn = pin!(builder.serve_connection(TokioIo::new(stream), service));
+    let result = match shutdown.until_started(conn.as_mut()).await {
+        Some(result) => result,
+        None => {
+            conn.as_mut().graceful_shutdown();
+            conn.await
+        },
+    };
+    if let Err(e) = result {
         debug!("{}: connection error: {}", peer, e);
     }
 }
@@ -814,46 +887,297 @@ mod tests {
         assert_eq!(allowed, TEST_ALLOW.split(", ").collect::<Vec<_>>());
     }
 
-    #[tokio::test(flavor = "multi_thread")]
-    async fn serves_http_over_unix_socket() {
-        use crate::testutil::{within, TempDir};
+    mod server {
+        use std::future::{pending, ready, Future};
+        use std::path::{Path, PathBuf};
+        use std::time::Instant;
+
+        use futures::future::{BoxFuture, FutureExt};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixStream;
+        use tokio::task::JoinHandle;
 
-        let dir = TempDir::new();
-        std::fs::write(dir.0.join("hello.txt"), "hello over unix\n").unwrap();
-        let config = format!(
-            r#"
-            [server]
-            [[location]]
-            route = [ "/files/*path" ]
-            methods = [ "webdav-ro" ]
-            handler = "filesystem"
-            directory = "{}"
-            "#,
-            dir.0.display()
-        );
-        let mut config: config::Config = toml::from_str(&config).unwrap();
-        config::build_routes("test", &mut config).unwrap();
-        let config = Arc::new(config);
-        let auth = auth::Auth::new(config.clone(), None).await.unwrap();
-        let server = Server::new(config.clone(), auth);
+        use super::*;
+        use crate::testutil::{within, TempDir};
 
-        let sock = dir.0.join("webdavd.sock");
-        let addr: ListenAddr = format!("unix/{}|0222", sock.display()).parse().unwrap();
-        let listener = addr.bind(&BindOptions::default()).unwrap();
-        let task = tokio::spawn(accept_loop(listener, server, None));
+        /// A server on a Unix socket in a temporary directory. The location
+        /// `/files/` serves the directory, read-write.
+        struct TestServer {
+            dir:  TempDir,
+            sock: PathBuf,
+        }
 
-        let mut stream = within(tokio::net::UnixStream::connect(&sock)).await.unwrap();
-        let req = "GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
-        within(stream.write_all(req.as_bytes())).await.unwrap();
-        let mut resp = String::new();
-        within(stream.read_to_string(&mut resp)).await.unwrap();
-        assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
-        assert!(resp.ends_with("\r\n\r\nhello over unix\n"), "{}", resp);
+        /// What `main` passes to `shutdown_gracefully`.
+        struct Running {
+            controller:   ShutdownController,
+            tasks:        JoinSet<()>,
+            auth_stopped: BoxFuture<'static, ()>,
+            timeout:      Duration,
+        }
 
-        // Stopping the server removes the socket file.
-        task.abort();
-        let _ = within(task).await;
-        assert!(!sock.exists());
+        impl TestServer {
+            /// Starts a server. `server_settings` go in the `[server]` section.
+            async fn start(server_settings: &str) -> (TestServer, Running) {
+                let dir = TempDir::new();
+                let config = format!(
+                    r#"
+                    [server]
+                    {}
+                    [[location]]
+                    route = [ "/files/*path" ]
+                    methods = [ "webdav-rw" ]
+                    handler = "filesystem"
+                    directory = "{}"
+                    "#,
+                    server_settings,
+                    dir.0.display()
+                );
+                let mut config: config::Config = toml::from_str(&config).unwrap();
+                config::build_routes("test", &mut config).unwrap();
+                let config = Arc::new(config);
+                let auth = auth::Auth::new(config.clone(), None).await.unwrap();
+                let auth_stopped = auth.stopped().boxed();
+                let server = Server::new(config.clone(), auth);
+
+                let sock = dir.0.join("webdavd.sock");
+                let addr: ListenAddr = format!("unix/{}|0222", sock.display()).parse().unwrap();
+                let listener = addr.bind(&BindOptions::default()).unwrap();
+                let controller = ShutdownController::new();
+                let mut tasks = JoinSet::new();
+                tasks.spawn(accept_loop(listener, server, None, controller.handle()));
+                let running = Running {
+                    controller,
+                    tasks,
+                    auth_stopped,
+                    timeout: config.server.shutdown_timeout,
+                };
+                (TestServer { dir, sock }, running)
+            }
+
+            async fn connect(&self) -> UnixStream {
+                within(UnixStream::connect(&self.sock)).await.unwrap()
+            }
+        }
+
+        impl Running {
+            /// Runs the shutdown sequence of `main` on a new task, without a
+            /// signal during the shutdown.
+            fn shutdown(self) -> JoinHandle<()> {
+                self.shutdown_with_signal(pending())
+            }
+
+            /// Runs the shutdown sequence of `main` on a new task.
+            /// `next_signal` stands for a SIGINT or SIGTERM during the
+            /// shutdown.
+            fn shutdown_with_signal(
+                self,
+                next_signal: impl Future<Output = &'static str> + Send + 'static,
+            ) -> JoinHandle<()> {
+                tokio::spawn(shutdown_gracefully(
+                    self.controller,
+                    self.tasks,
+                    self.auth_stopped,
+                    self.timeout,
+                    next_signal,
+                ))
+            }
+        }
+
+        /// Reads one response: the head, then a body of `Content-Length`
+        /// bytes.
+        async fn read_response(stream: &mut UnixStream) -> String {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(within(stream.read_u8()).await.unwrap());
+            }
+            let head = String::from_utf8(head).unwrap();
+            let length = head
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+                .map_or(0, |(_, value)| value.trim().parse().unwrap());
+            let mut body = vec![0; length];
+            within(stream.read_exact(&mut body)).await.unwrap();
+            head + std::str::from_utf8(&body).unwrap()
+        }
+
+        /// Reads until the server closes the connection.
+        async fn read_to_end(stream: &mut UnixStream) -> String {
+            let mut rest = String::new();
+            within(stream.read_to_string(&mut rest)).await.unwrap();
+            rest
+        }
+
+        /// Sends the head of a PUT of 10 bytes, and the first 5 bytes. Returns
+        /// when the server reads the body.
+        async fn start_upload(stream: &mut UnixStream, path: &str) {
+            let head = format!(
+                "PUT {} HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nExpect: 100-continue\r\n\r\n",
+                path
+            );
+            within(stream.write_all(head.as_bytes())).await.unwrap();
+            // The server sends "100 Continue" when it starts to read the body.
+            let resp = read_response(stream).await;
+            assert!(resp.starts_with("HTTP/1.1 100 Continue\r\n"), "{}", resp);
+            within(stream.write_all(b"hello")).await.unwrap();
+        }
+
+        async fn wait_until_removed(path: &Path) {
+            within(async {
+                while path.exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn serves_http_over_unix_socket() {
+            let (srv, running) = TestServer::start("").await;
+            std::fs::write(srv.dir.0.join("hello.txt"), "hello over unix\n").unwrap();
+
+            let mut stream = srv.connect().await;
+            let req = "GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+            within(stream.write_all(req.as_bytes())).await.unwrap();
+            let resp = read_to_end(&mut stream).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
+            assert!(resp.ends_with("\r\n\r\nhello over unix\n"), "{}", resp);
+
+            // Stopping the server removes the socket file.
+            within(running.shutdown()).await.unwrap();
+            assert!(!srv.sock.exists());
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn shutdown_completes_inflight_upload() {
+            let (srv, running) = TestServer::start("").await;
+            let mut stream = srv.connect().await;
+            start_upload(&mut stream, "/files/upload.txt").await;
+
+            // The listener stops, but the shutdown waits for the upload.
+            let shutdown = running.shutdown();
+            wait_until_removed(&srv.sock).await;
+            assert!(within(UnixStream::connect(&srv.sock)).await.is_err());
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!shutdown.is_finished());
+
+            // The upload completes, then the server closes the connection.
+            within(stream.write_all(b"world")).await.unwrap();
+            let resp = read_to_end(&mut stream).await;
+            assert!(resp.starts_with("HTTP/1.1 201 Created\r\n"), "{}", resp);
+            let file = std::fs::read_to_string(srv.dir.0.join("upload.txt")).unwrap();
+            assert_eq!(file, "helloworld");
+
+            // Well before the default timeout of 30s.
+            within(shutdown).await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn shutdown_closes_idle_keepalive_connection() {
+            let (srv, running) = TestServer::start("").await;
+            std::fs::write(srv.dir.0.join("hello.txt"), "hello\n").unwrap();
+            let mut stream = srv.connect().await;
+            let req = "GET /files/hello.txt HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            within(stream.write_all(req.as_bytes())).await.unwrap();
+            let resp = read_response(&mut stream).await;
+            assert!(resp.starts_with("HTTP/1.1 200 OK\r\n"), "{}", resp);
+            assert!(resp.ends_with("\r\n\r\nhello\n"), "{}", resp);
+
+            // The connection is idle: the server closes it, well before the
+            // default timeout of 30s.
+            let shutdown = running.shutdown();
+            assert_eq!(read_to_end(&mut stream).await, "");
+            within(shutdown).await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn shutdown_timeout_abandons_stalled_upload() {
+            let (srv, running) = TestServer::start("shutdown_timeout = 1").await;
+            let mut stream = srv.connect().await;
+            start_upload(&mut stream, "/files/stalled.txt").await;
+
+            // Not before the timeout, and well before the default of 30s.
+            let started = Instant::now();
+            within(running.shutdown()).await.unwrap();
+            assert!(started.elapsed() >= Duration::from_secs(1));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn second_signal_stops_waiting() {
+            let (srv, running) = TestServer::start("").await;
+            let mut stream = srv.connect().await;
+            start_upload(&mut stream, "/files/stalled.txt").await;
+
+            // Well before the default timeout of 30s.
+            let second_signal = async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                "SIGINT"
+            };
+            within(running.shutdown_with_signal(second_signal)).await.unwrap();
+        }
+
+        /// An accept loop that never stops, as if dropping its socket file
+        /// hangs. It holds a handle, like a real accept loop.
+        fn stuck_accept_loop() -> (ShutdownController, JoinSet<()>) {
+            let controller = ShutdownController::new();
+            let shutdown = controller.handle();
+            let mut tasks = JoinSet::new();
+            tasks.spawn(async move {
+                let _shutdown = shutdown;
+                pending::<()>().await
+            });
+            (controller, tasks)
+        }
+
+        #[tokio::test]
+        async fn stuck_accept_loop_does_not_block_timeout() {
+            for timeout in [Duration::from_millis(200), Duration::ZERO] {
+                let (controller, tasks) = stuck_accept_loop();
+                let started = Instant::now();
+                within(shutdown_gracefully(
+                    controller,
+                    tasks,
+                    ready(()),
+                    timeout,
+                    pending(),
+                ))
+                .await;
+                assert!(started.elapsed() >= timeout);
+            }
+        }
+
+        #[tokio::test]
+        async fn stuck_accept_loop_does_not_block_second_signal() {
+            let (controller, tasks) = stuck_accept_loop();
+            let timeout = Duration::from_secs(3600);
+            within(shutdown_gracefully(
+                controller,
+                tasks,
+                ready(()),
+                timeout,
+                ready("SIGTERM"),
+            ))
+            .await;
+        }
+
+        #[tokio::test]
+        async fn shutdown_waits_for_auth_to_stop() {
+            let (stop_auth, auth_stopped) = tokio::sync::oneshot::channel::<()>();
+            let auth_stopped = async {
+                let _ = auth_stopped.await;
+            };
+            let timeout = Duration::from_secs(3600);
+            let shutdown = tokio::spawn(shutdown_gracefully(
+                ShutdownController::new(),
+                JoinSet::new(),
+                auth_stopped,
+                timeout,
+                pending(),
+            ));
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(!shutdown.is_finished());
+            drop(stop_auth);
+            within(shutdown).await.unwrap();
+        }
     }
 }

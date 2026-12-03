@@ -21,6 +21,12 @@
   # Server: header to send (default: "webdavd-rs")
   identification = "webdavd-rs"
 
+  # On SIGINT or SIGTERM, the server stops accepting new connections and
+  # waits up to this many seconds for open requests to complete, then
+  # closes the remaining connections (default: 30). A second SIGINT or
+  # SIGTERM skips the rest of this wait.
+  # shutdown_timeout = 30
+
 #
 # User settings.
 #

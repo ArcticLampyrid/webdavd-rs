@@ -33,7 +33,9 @@ use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use super::protocol::{self, AuthRequest, Method, Notification, RpcMessage, RpcResult};
-use super::{disable_core_dumps, take_stdio, ProcessCommand, BROKER_PID_ENV, WORKER_SUBCOMMAND};
+use super::{
+    disable_core_dumps, discard_stop_signals, take_stdio, ProcessCommand, BROKER_PID_ENV, WORKER_SUBCOMMAND,
+};
 
 const PING_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTH_TIMEOUT: Duration = Duration::from_secs(30);
@@ -71,6 +73,7 @@ pub fn main(workers: usize, allowed_services: HashSet<String>) -> io::Result<()>
 /// Sets up the process, then serves requests until end of input.
 pub(super) fn run(opts: Options) -> io::Result<()> {
     let (input, output) = take_stdio()?;
+    discard_stop_signals()?;
     disable_core_dumps()?;
     tokio::runtime::Builder::new_current_thread()
         .enable_io()
