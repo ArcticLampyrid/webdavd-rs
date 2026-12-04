@@ -11,6 +11,7 @@ use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 use crate::listen::ListenAddr;
+use crate::proxy::TrustedProxy;
 use crate::router::Router;
 
 #[derive(Deserialize, Debug)]
@@ -78,6 +79,11 @@ pub struct Server {
     /// How long to wait for open connections at shutdown.
     #[serde(deserialize_with = "deserialize_secs", default = "default_shutdown_timeout")]
     pub shutdown_timeout:   Duration,
+    /// Proxies whose `X-Forwarded-For` header the server trusts. Empty by
+    /// default: the server ignores the header.
+    #[serde(default)]
+    #[cfg_attr(not(feature = "pam"), allow(dead_code))]
+    pub trusted_proxies:    Vec<TrustedProxy>,
 }
 
 fn default_shutdown_timeout() -> Duration {
@@ -414,5 +420,36 @@ mod tests {
         assert_eq!(timeout("shutdown_timeout = 5").unwrap(), Duration::from_secs(5));
         assert_eq!(timeout("shutdown_timeout = 0").unwrap(), Duration::ZERO);
         assert!(timeout("shutdown_timeout = -1").is_err());
+    }
+
+    fn trusted_proxies(toml: &str) -> Result<Vec<String>, String> {
+        toml::from_str::<Server>(toml)
+            .map(|server| server.trusted_proxies.iter().map(ToString::to_string).collect())
+            .map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn trusted_proxies_default_empty() {
+        assert_eq!(trusted_proxies(""), Ok(vec![]));
+        assert_eq!(trusted_proxies("trusted_proxies = []"), Ok(vec![]));
+    }
+
+    #[test]
+    fn trusted_proxies_list() {
+        assert_eq!(
+            trusted_proxies(r#"trusted_proxies = [ "127.0.0.1", "::1", "10.0.0.0/8", "fc00::/7", "unix" ]"#),
+            Ok(["127.0.0.1", "::1", "10.0.0.0/8", "fc00::/7", "unix"]
+                .map(String::from)
+                .to_vec())
+        );
+    }
+
+    #[test]
+    fn trusted_proxies_reports_bad_entry() {
+        let err = trusted_proxies(r#"trusted_proxies = [ "127.0.0.1", "10.0.0.0/33" ]"#).unwrap_err();
+        assert!(err.contains("10.0.0.0/33"), "{}", err);
+        assert!(err.contains("must not be more than 32"), "{}", err);
+        assert!(trusted_proxies(r#"trusted_proxies = [ "localhost" ]"#).is_err());
+        assert!(trusted_proxies(r#"trusted_proxies = "127.0.0.1""#).is_err());
     }
 }

@@ -6,6 +6,8 @@ use crate::config::{AuthType, Config, Location};
 use crate::listen::PeerAddr;
 #[cfg(feature = "pam")]
 use crate::pam::{BrokerOptions, PamAuth, PamError};
+#[cfg(feature = "pam")]
+use crate::proxy::resolve_client_ip;
 
 use headers::{authorization::Basic, Authorization, HeaderMapExt};
 use http::status::StatusCode;
@@ -104,7 +106,8 @@ impl Auth {
         pass: &'a str,
         peer: PeerAddr,
     ) -> Result<String, StatusCode> {
-        let ip_string = client_ip(peer, req.headers());
+        let trusted = &self.config.server.trusted_proxies;
+        let ip_string = resolve_client_ip(peer, req.headers(), trusted).map(|ip| ip.to_string());
         let ip_ref = ip_string.as_deref();
 
         // A cache hit skips the PAM conversation.
@@ -194,23 +197,6 @@ impl Auth {
     }
 }
 
-// The client IP address for PAM. A peer on this host (loopback or Unix
-// socket) is usually a proxy: the address then comes from the
-// x-forwarded-for header, if present.
-#[cfg(feature = "pam")]
-fn client_ip(peer: PeerAddr, headers: &http::HeaderMap) -> Option<String> {
-    peer.ip()
-        .filter(|ip| !ip.is_loopback())
-        .map(|ip| ip.to_string())
-        .or_else(|| {
-            headers
-                .get("x-forwarded-for")
-                .and_then(|s| s.to_str().ok())
-                .and_then(|s| s.split(',').next())
-                .map(|s| s.trim().to_owned())
-        })
-}
-
 // Key for the PAM cache. The submitted user name is stored in the value to
 // detect hash collisions.
 #[cfg(feature = "pam")]
@@ -224,37 +210,4 @@ fn pam_cache_key(service: &str, user: &str, pass: &str, remip: Option<&str>) -> 
     pass.hash(&mut s);
     remip.hash(&mut s);
     s.finish()
-}
-
-#[cfg(all(test, feature = "pam"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn client_ip_trusts_forwarded_for_from_local_peers_only() {
-        let tcp = |s: &str| PeerAddr::Tcp(s.parse().unwrap());
-        let none = http::HeaderMap::new();
-        let mut forwarded = http::HeaderMap::new();
-        forwarded.insert("x-forwarded-for", " 203.0.113.7 , 10.0.0.1".parse().unwrap());
-
-        let local = [
-            PeerAddr::Unix,
-            tcp("127.0.0.1:1234"),
-            tcp("127.1.2.3:1234"),
-            tcp("[::1]:1234"),
-        ];
-        for peer in local {
-            assert_eq!(client_ip(peer, &forwarded).as_deref(), Some("203.0.113.7"));
-            assert_eq!(client_ip(peer, &none), None);
-        }
-
-        let remote = [
-            (tcp("192.0.2.1:1234"), "192.0.2.1"),
-            (tcp("[2001:db8::1]:1234"), "2001:db8::1"),
-        ];
-        for (peer, ip) in remote {
-            assert_eq!(client_ip(peer, &forwarded).as_deref(), Some(ip));
-            assert_eq!(client_ip(peer, &none).as_deref(), Some(ip));
-        }
-    }
 }
